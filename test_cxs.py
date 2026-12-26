@@ -305,6 +305,16 @@ class CxsTest(unittest.TestCase):
             self.assertIn("pull", self.run_cxs("update")[1])
         self.assertEqual(copy.read_text(), "old")
 
+    def test_version(self):
+        self.serve_release("1.0.0", None)
+        code, out = self.run_cxs("version")
+        self.assertEqual((code, out), (0, "cxs 0.0.1\nUpdate 1.0.0 available, run: cxs update\n"))
+        with mock.patch.object(cxs, "VERSION", "1.0.0"):
+            self.assertIn("latest version", self.run_cxs("version")[1])
+        with mock.patch.object(cxs, "RELEASES", "http://127.0.0.1:1"):
+            code, out = self.run_cxs("version")
+        self.assertEqual((code, out), (0, "cxs 0.0.1\nCould not check for updates.\n"))
+
     def test_update_check_is_cached_and_never_fails(self):
         self.store.mkdir()
         self.serve_release("1.0.0", None)
@@ -335,7 +345,7 @@ class CxsTest(unittest.TestCase):
     def test_help_covers_every_command(self):
         code, text = self.run_cxs("help")
         self.assertEqual(code, 0)
-        for name in ("list", "add", "use", "rm", "update", "help"):
+        for name in ("list", "add", "use", "rm", "version", "update", "help"):
             self.assertRegex(text, rf"(?m)^  {name}\b")
             code, detail = self.run_cxs("help", name)
             self.assertEqual(code, 0)

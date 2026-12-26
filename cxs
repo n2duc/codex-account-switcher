@@ -19,7 +19,7 @@ from pathlib import Path
 
 LIVE = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
 STORE = Path(os.environ.get("CXS_HOME") or Path.home() / ".codex-accounts")
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 SELF = Path(__file__).resolve()
 RELEASES = "https://github.com/n2duc/codex-account-switcher/releases"
 APP_ID = "com.openai.codex"
@@ -416,6 +416,17 @@ def check_update():
     return latest if newer and newer > version_tuple(VERSION) else None
 
 
+def cmd_version(_):
+    print(f"cxs {VERSION}")
+    latest = fetch_latest()
+    if not latest:
+        print("Could not check for updates.")
+    elif version_tuple(latest) > version_tuple(VERSION):
+        print(color("33", f"Update {latest} available, run: cxs update"))
+    else:
+        print("You have the latest version.")
+
+
 def cmd_update(_):
     latest = fetch_latest()
     if not latest:
@@ -565,6 +576,7 @@ COMMANDS
   add                  Log in to another account
   use <account>        Switch to an account
   rm <account>         Delete a saved account from this machine
+  version              Show the version and check for a newer one
   update               Update cxs to the latest version
   help [command]       Show this help, or details and examples for a command
 
@@ -602,7 +614,7 @@ def build_parser():
     p = Parser(prog="cxs")
     p.main_help = HELP.format(store=str(STORE).replace(str(Path.home()), "~", 1))
     p.set_defaults(fn=cmd_list, json=False)
-    p.add_argument("--version", action="version", version=f"cxs {VERSION}")
+    p.add_argument("-v", "--version", action="version", version=f"cxs {VERSION}")
     sub = p.add_subparsers(dest="command", metavar="command")
 
     def command(name, fn, description, examples, aliases=()):
@@ -647,6 +659,12 @@ def build_parser():
     s.add_argument("account", help=account_help)
     s.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
 
+    command("version", cmd_version,
+            "Show the installed version and check GitHub for a newer one.\n"
+            "\"cxs --version\" (or -v) prints only the version, without going online.",
+            "  cxs version\n"
+            "  cxs --version")
+
     command("update", cmd_update,
             "Update cxs to the latest release on GitHub.\n"
             "\"cxs list\" looks for a new version once a day. Set CXS_NO_UPDATE_CHECK=1 to turn that off.",
@@ -657,7 +675,7 @@ def build_parser():
 
     s = command("help", cmd_help, "Show help for cxs or for one command.", "  cxs help use")
     s.add_argument("topic", nargs="?", metavar="command", choices=list(sub.choices),
-                   help="list, add, use, rm, update or help")
+                   help="list, add, use, rm, version, update or help")
     return p
 
 

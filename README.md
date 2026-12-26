@@ -42,6 +42,7 @@ cxs use 2     # switch
 | `cxs add` | Log in to another account; the current one is saved automatically and stays active |
 | `cxs use 2` / `cxs use ann@example.com` / `cxs use ann` | Switch by list number, email, or part of an email (`-y` skips confirmation, `-f` skips the account check) |
 | `cxs rm 2` | Delete a saved account |
+| `cxs version` | Show the version and check for a newer one (`cxs --version` works offline) |
 | `cxs update` | Update cxs to the latest release |
 | `cxs help` / `cxs help use` | Show help, or details and examples for one command |
 
