@@ -19,7 +19,7 @@ from pathlib import Path
 
 LIVE = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
 STORE = Path(os.environ.get("CXS_HOME") or Path.home() / ".codex-accounts")
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 SELF = Path(__file__).resolve()
 RELEASES = "https://github.com/n2duc/codex-account-switcher/releases"
 APP_ID = "com.openai.codex"
