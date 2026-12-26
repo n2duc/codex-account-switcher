@@ -19,12 +19,15 @@ from pathlib import Path
 
 LIVE = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
 STORE = Path(os.environ.get("CXS_HOME") or Path.home() / ".codex-accounts")
-VERSION = "0.1.0"
+VERSION = "0.2.0"
+SELF = Path(__file__).resolve()
+RELEASES = "https://github.com/n2duc/codex-account-switcher/releases"
 APP_ID = "com.openai.codex"
 APP_CODEX = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
 QUERY_TIMEOUT = 20
 QUIT_TIMEOUT = 30
 REOPEN_TIMEOUT = 20
+UPDATE_CHECK_EVERY = 24 * 3600
 
 # Rule: the active account's tokens are only used and refreshed through LIVE. Refresh
 # tokens may rotate, so the active account's entry in STORE is just a copy, updated
@@ -381,6 +384,70 @@ def open_app():
         time.sleep(1)
 
 
+# ---------- updates ----------
+
+def version_tuple(text):
+    m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", text or "")
+    return tuple(map(int, m.groups())) if m else None
+
+
+def fetch_latest():
+    """Version of the latest GitHub release, or None if it cannot be read."""
+    # /releases/latest redirects to /releases/tag/vX.Y.Z; this avoids GitHub API rate limits.
+    r = subprocess.run(["curl", "-sS", "--max-time", "4", "-o", "/dev/null", "-w", "%{redirect_url}",
+                        RELEASES + "/latest"], capture_output=True, text=True)
+    tag = r.stdout.strip().rsplit("/", 1)[-1]
+    return tag.lstrip("v") if version_tuple(tag) else None
+
+
+def check_update():
+    """Newer version available, asking GitHub at most once a day. Never fails."""
+    cache = STORE / ".update.json"
+    try:
+        data = json.loads(cache.read_text())
+        fresh, latest = 0 <= time.time() - data["checked"] < UPDATE_CHECK_EVERY, data["latest"]
+    except (OSError, ValueError, KeyError, TypeError):
+        fresh, latest = False, None
+    if not fresh:
+        latest = fetch_latest() or latest
+        with contextlib.suppress(OSError):
+            write_private(cache, json.dumps({"checked": time.time(), "latest": latest}))
+    newer = version_tuple(latest)
+    return latest if newer and newer > version_tuple(VERSION) else None
+
+
+def cmd_update(_):
+    latest = fetch_latest()
+    if not latest:
+        raise Error(f"Could not check for updates. See {RELEASES}")
+    if version_tuple(latest) <= version_tuple(VERSION):
+        print(f"cxs {VERSION} is up to date.")
+        return
+    if (SELF.parent / ".git").exists():
+        raise Error(f"This copy runs from a git checkout. Update it with: git -C {SELF.parent} pull")
+    try:
+        fd, tmp = tempfile.mkstemp(dir=SELF.parent, prefix=".cxs-")
+    except OSError as e:
+        raise Error(f"Cannot write to {SELF.parent}: {e.strerror}")
+    os.close(fd)
+    try:
+        url = f"{RELEASES}/download/v{latest}/cxs"
+        r = subprocess.run(["curl", "-fsSL", "--max-time", "60", "-o", tmp, url],
+                           capture_output=True, text=True)
+        if r.returncode:
+            raise Error(f"Download failed, nothing changed: {r.stderr.strip()}")
+        # Make sure the new file really runs before replacing this one.
+        r = subprocess.run([sys.executable, tmp, "--version"], capture_output=True, text=True)
+        if r.stdout.strip() != f"cxs {latest}":
+            raise Error("The downloaded file is not valid, nothing changed.")
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, SELF)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+    print(color("32", f"Updated cxs {VERSION} -> {latest}"))
+
+
 # ---------- commands ----------
 
 def swap(name):
@@ -394,15 +461,23 @@ def swap(name):
 
 
 def cmd_list(args):
-    rows = collect()
     if args.json:
-        print(json.dumps(rows, ensure_ascii=False, indent=2))
-    elif rows:
-        show(rows)
-        if sys.stdout.isatty():
-            print(color("2", "\nSwitch: cxs use <number or email>   Add account: cxs add"))
-    else:
-        print("No accounts yet. Run: cxs add")
+        print(json.dumps(collect(), ensure_ascii=False, indent=2))
+        return
+    interactive = sys.stdout.isatty()
+    with ThreadPoolExecutor(1) as pool:  # runs alongside the quota queries, so it adds no wait
+        wanted = interactive and not os.environ.get("CXS_NO_UPDATE_CHECK")
+        update = pool.submit(check_update) if wanted else None
+        rows = collect()
+        if rows:
+            show(rows)
+            if interactive:
+                print(color("2", "\nSwitch: cxs use <number or email>   Add account: cxs add"))
+        else:
+            print("No accounts yet. Run: cxs add")
+        latest = update.result() if update else None
+    if latest:
+        print(color("33", f"\nUpdate {latest} available (you have {VERSION}), run: cxs update"))
 
 
 def cmd_use(args):
@@ -490,6 +565,7 @@ COMMANDS
   add                  Log in to another account
   use <account>        Switch to an account
   rm <account>         Delete a saved account from this machine
+  update               Update cxs to the latest version
   help [command]       Show this help, or details and examples for a command
 
   <account> is the number shown by "cxs list", an email, or part of an email.
@@ -571,12 +647,17 @@ def build_parser():
     s.add_argument("account", help=account_help)
     s.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
 
+    command("update", cmd_update,
+            "Update cxs to the latest release on GitHub.\n"
+            "\"cxs list\" looks for a new version once a day. Set CXS_NO_UPDATE_CHECK=1 to turn that off.",
+            "  cxs update")
+
     def cmd_help(args):
         (sub.choices[args.topic] if args.topic else p).print_help()
 
     s = command("help", cmd_help, "Show help for cxs or for one command.", "  cxs help use")
     s.add_argument("topic", nargs="?", metavar="command", choices=list(sub.choices),
-                   help="list, add, use, rm or help")
+                   help="list, add, use, rm, update or help")
     return p
 
 

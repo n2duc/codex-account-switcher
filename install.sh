@@ -2,7 +2,7 @@
 # Install or update cxs: downloads one file into ~/.local/bin (or $CXS_INSTALL_DIR).
 set -eu
 
-url="${CXS_URL:-https://raw.githubusercontent.com/n2duc/codex-account-switcher/main/cxs}"
+url="${CXS_URL:-https://github.com/n2duc/codex-account-switcher/releases/latest/download/cxs}"
 dir="${CXS_INSTALL_DIR:-$HOME/.local/bin}"
 
 fail() { echo "cxs install: $1" >&2; exit 1; }

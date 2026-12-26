@@ -9,7 +9,9 @@ import os
 import stat
 import sys
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -241,10 +243,99 @@ class CxsTest(unittest.TestCase):
         self.assertEqual(self.run_cxs("rm", "bob", "-y")[0], 0)
         self.assertEqual(list(cxs.profiles()), ["ann@example.com"])
 
+    def serve_release(self, version, body, copy_version="0.0.1"):
+        """Fake GitHub releases on localhost and an installed copy of cxs. -> path of the copy"""
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append(self.path)
+                if self.path == "/latest":
+                    self.send_response(302)
+                    self.send_header("Location", f"/tag/v{version}")
+                    self.end_headers()
+                elif self.path == f"/download/v{version}/cxs" and body:
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(body.encode())
+                else:
+                    self.send_error(404)
+
+            def log_message(self, *args):
+                pass
+
+        self.hits = hits = []
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        copy = self.store.parent / "bin" / "cxs"
+        copy.parent.mkdir()
+        copy.write_text("old")
+        p = mock.patch.multiple(cxs, RELEASES=f"http://127.0.0.1:{server.server_port}",
+                                SELF=copy, VERSION=copy_version)
+        p.start()
+        self.addCleanup(p.stop)
+        return copy
+
+    def test_update_replaces_the_file(self):
+        copy = self.serve_release("0.10.0", 'print("cxs 0.10.0")\n', copy_version="0.9.0")
+        code, out = self.run_cxs("update")
+        self.assertEqual(code, 0, out)
+        self.assertIn("0.9.0 -> 0.10.0", out)
+        self.assertIn("0.10.0", copy.read_text())
+        self.assertTrue(os.access(copy, os.X_OK))
+        self.assertEqual([p.name for p in copy.parent.iterdir()], ["cxs"])
+
+    def test_bad_update_changes_nothing(self):
+        for body in ("not python at all", None):
+            with self.subTest(body=body):
+                copy = self.serve_release("1.0.0", body)
+                code, out = self.run_cxs("update")
+                self.assertEqual(code, 1)
+                self.assertIn("nothing changed", out)
+                self.assertEqual(copy.read_text(), "old")
+                self.assertEqual([p.name for p in copy.parent.iterdir()], ["cxs"])
+                copy.unlink()
+                copy.parent.rmdir()
+
+    def test_update_when_current_or_git_checkout(self):
+        copy = self.serve_release("1.0.0", None, copy_version="1.0.0")
+        self.assertIn("up to date", self.run_cxs("update")[1])
+        (copy.parent / ".git").mkdir()
+        with mock.patch.object(cxs, "VERSION", "0.9.0"):
+            self.assertIn("pull", self.run_cxs("update")[1])
+        self.assertEqual(copy.read_text(), "old")
+
+    def test_update_check_is_cached_and_never_fails(self):
+        self.store.mkdir()
+        self.serve_release("1.0.0", None)
+        self.assertEqual([cxs.check_update(), cxs.check_update()], ["1.0.0", "1.0.0"])
+        self.assertEqual(self.hits, ["/latest"])
+        (self.store / ".update.json").write_text("broken")
+        with mock.patch.object(cxs, "RELEASES", "http://127.0.0.1:1"):
+            self.assertIsNone(cxs.check_update())
+
+    def test_list_shows_update_only_in_a_terminal(self):
+        self.two_accounts()
+        self.serve_release("1.0.0", None)
+        self.assertNotIn("Update", self.run_cxs("list")[1])
+        self.assertEqual(self.hits, [])
+
+        class Tty(io.StringIO):
+            def isatty(self):
+                return True
+
+        out = Tty()
+        with contextlib.redirect_stdout(out):
+            cxs.main(["list"])
+        self.assertIn("Update 1.0.0 available (you have 0.0.1), run: cxs update", out.getvalue())
+        with mock.patch.dict(os.environ, {"CXS_NO_UPDATE_CHECK": "1"}), contextlib.redirect_stdout(Tty()) as out:
+            cxs.main(["list"])
+        self.assertNotIn("Update", out.getvalue())
+
     def test_help_covers_every_command(self):
         code, text = self.run_cxs("help")
         self.assertEqual(code, 0)
-        for name in ("list", "add", "use", "rm", "help"):
+        for name in ("list", "add", "use", "rm", "update", "help"):
             self.assertRegex(text, rf"(?m)^  {name}\b")
             code, detail = self.run_cxs("help", name)
             self.assertEqual(code, 0)

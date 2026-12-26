@@ -17,7 +17,7 @@ Switch between your Codex accounts from the terminal, and see how much of each a
 curl -fsSL https://raw.githubusercontent.com/n2duc/codex-account-switcher/main/install.sh | sh
 ```
 
-This puts one file, `cxs`, in `~/.local/bin`. Run it again to update. You need macOS, Python 3.9+, and the ChatGPT app or the Codex CLI.
+This puts one file, `cxs`, in `~/.local/bin`. You need macOS, Python 3.9+, and the ChatGPT app or the Codex CLI.
 
 Prefer to read the code first? Clone the repository and link the script:
 
@@ -42,6 +42,7 @@ cxs use 2     # switch
 | `cxs add` | Log in to another account; the current one is saved automatically and stays active |
 | `cxs use 2` / `cxs use ann@example.com` / `cxs use ann` | Switch by list number, email, or part of an email (`-y` skips confirmation, `-f` skips the account check) |
 | `cxs rm 2` | Delete a saved account |
+| `cxs update` | Update cxs to the latest release |
 | `cxs help` / `cxs help use` | Show help, or details and examples for one command |
 
 Switching quits and reopens the ChatGPT app, so running tasks will stop. Restart any open Codex CLI/IDE sessions yourself.
@@ -52,6 +53,7 @@ Switching quits and reopens the ChatGPT app, so running tasks will stop. Restart
 - `~/.codex-accounts` contains login tokens (files are 0600). Do not commit, sync or share it.
 - Chat history, config and skills in `~/.codex` are shared by all accounts.
 - Quotas come from `codex app-server` (`account/rateLimits/read`), which is still marked experimental and may change between Codex versions.
+- `cxs list` asks GitHub for a new version once a day and tells you if there is one. Set `CXS_NO_UPDATE_CHECK=1` to turn that off.
 
 ## Uninstall
 
@@ -67,6 +69,12 @@ python3 -m unittest -v
 ```
 
 The tests use fake tokens in temporary folders and never touch your real login.
+
+To publish a release, set `VERSION` in `cxs`, commit, then push a matching tag. GitHub Actions runs the tests and creates the release:
+
+```bash
+git tag v0.2.0 && git push origin main v0.2.0
+```
 
 ## Disclaimer
 
