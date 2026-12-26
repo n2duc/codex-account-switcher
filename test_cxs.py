@@ -248,7 +248,7 @@ class CxsTest(unittest.TestCase):
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
                 hits.append(self.path)
-                if self.path == "/latest":
+                if self.path.startswith("/latest?t="):
                     self.send_response(302)
                     self.send_header("Location", f"/tag/v{version}")
                     self.end_headers()
@@ -319,7 +319,7 @@ class CxsTest(unittest.TestCase):
         self.store.mkdir()
         self.serve_release("1.0.0", None)
         self.assertEqual([cxs.check_update(), cxs.check_update()], ["1.0.0", "1.0.0"])
-        self.assertEqual(self.hits, ["/latest"])
+        self.assertEqual(len(self.hits), 1)
         (self.store / ".update.json").write_text("broken")
         with mock.patch.object(cxs, "RELEASES", "http://127.0.0.1:1"):
             self.assertIsNone(cxs.check_update())

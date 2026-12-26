@@ -394,8 +394,9 @@ def version_tuple(text):
 def fetch_latest():
     """Version of the latest GitHub release, or None if it cannot be read."""
     # /releases/latest redirects to /releases/tag/vX.Y.Z; this avoids GitHub API rate limits.
+    # GitHub may serve that redirect from a stale cache right after a release, hence the ?t=.
     r = subprocess.run(["curl", "-sS", "--max-time", "4", "-o", "/dev/null", "-w", "%{redirect_url}",
-                        RELEASES + "/latest"], capture_output=True, text=True)
+                        f"{RELEASES}/latest?t={int(time.time())}"], capture_output=True, text=True)
     tag = r.stdout.strip().rsplit("/", 1)[-1]
     return tag.lstrip("v") if version_tuple(tag) else None
 
