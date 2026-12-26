@@ -1,0 +1,597 @@
+#!/usr/bin/env python3
+"""cxs - switch Codex / ChatGPT app accounts and check 5h / weekly quota."""
+import argparse
+import base64
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+LIVE = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+STORE = Path(os.environ.get("CXS_HOME") or Path.home() / ".codex-accounts")
+VERSION = "0.1.0"
+APP_ID = "com.openai.codex"
+APP_CODEX = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
+QUERY_TIMEOUT = 20
+QUIT_TIMEOUT = 30
+REOPEN_TIMEOUT = 20
+
+# Rule: the active account's tokens are only used and refreshed through LIVE. Refresh
+# tokens may rotate, so the active account's entry in STORE is just a copy, updated
+# from LIVE (sync_live) before every operation.
+
+
+class Error(Exception):
+    pass
+
+
+# ---------- auth.json ----------
+
+def read_auth(home):
+    try:
+        data = json.loads((home / "auth.json").read_text())
+    except FileNotFoundError:
+        return None
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def write_private(path, text):
+    """Atomically write a 0600 file."""
+    path = Path(os.path.realpath(path))
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix="." + path.name)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+        raise
+
+
+def write_auth(home, auth):
+    write_private(home / "auth.json", json.dumps(auth, indent=2))
+
+
+def identify(auth):
+    """-> (key, email). key is None when no login is recognized."""
+    if not auth:
+        return None, None
+    tokens = auth.get("tokens") or {}
+    try:
+        part = tokens["id_token"].split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+        info = claims.get("https://api.openai.com/auth") or {}
+        user = info.get("chatgpt_user_id") or info.get("user_id") or claims.get("sub")
+        account = tokens.get("account_id") or info.get("chatgpt_account_id")
+        # Members of one workspace share account_id, so the user is needed too.
+        if user and account:
+            return f"{user}:{account}", claims.get("email")
+    except (KeyError, IndexError, ValueError, AttributeError, TypeError):
+        pass
+    if auth.get("OPENAI_API_KEY"):
+        digest = hashlib.sha256(auth["OPENAI_API_KEY"].encode()).hexdigest()
+        return "apikey:" + digest[:16], "API key"
+    return None, None
+
+
+# ---------- account store ----------
+
+def profiles():
+    """folder name -> (home, auth, key, email), oldest first so numbers stay stable"""
+    out = {}
+    if STORE.is_dir():
+        homes = [h for h in STORE.iterdir() if h.is_dir() and not h.name.startswith(".")]
+        for home in sorted(homes, key=lambda h: (h.stat().st_birthtime, h.name)):
+            auth = read_auth(home)
+            key, email = identify(auth)
+            if key:
+                out[home.name] = (home, auth, key, email or home.name)
+    return out
+
+
+def resolve(ref, saved):
+    """Find an account by list number, email, or part of an email. -> folder name"""
+    names = list(saved)
+    if ref.isdigit() and 1 <= int(ref) <= len(names):
+        return names[int(ref) - 1]
+    want = ref.lower()
+    hits = ([n for n in names if want in (saved[n][3].lower(), n.lower())]
+            or [n for n in names if want in saved[n][3].lower()])
+    if len(hits) == 1:
+        return hits[0]
+    listing = "\n".join(f"  {names.index(n) + 1}  {saved[n][3]}" for n in hits or names)
+    if hits:
+        raise Error(f"{ref!r} matches several accounts, use the number:\n{listing}")
+    raise Error(f"No account matches {ref!r}." + (f" Saved accounts:\n{listing}" if names else " Run: cxs add"))
+
+
+def init_home(home):
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    write_private(home / "config.toml", 'cli_auth_credentials_store = "file"\n')
+
+
+def store_auth(auth):
+    """Save a login, updating the existing entry for the same account. -> (folder name, is new)"""
+    key, email = identify(auth)
+    if not key:
+        raise Error("Could not read account info from auth.json.")
+    name = next((n for n, p in profiles().items() if p[2] == key), None)
+    if name:
+        write_auth(STORE / name, auth)
+        return name, False
+    base = re.sub(r"[^A-Za-z0-9@._+-]", "-", email or "account").lstrip(".-+") or "account"
+    name, n = base, 2
+    while (STORE / name).exists():  # same email in another workspace
+        name, n = f"{base}-{n}", n + 1
+    init_home(STORE / name)
+    write_auth(STORE / name, auth)
+    return name, True
+
+
+def sync_live():
+    """Save the active account, or its latest tokens, into the store. -> folder name or None"""
+    live = read_auth(LIVE)
+    key, _ = identify(live)
+    if not key:
+        return None
+    for name, (home, auth, saved_key, _) in profiles().items():
+        if saved_key == key:
+            if live != auth and (live.get("last_refresh") or "") >= (auth.get("last_refresh") or ""):
+                write_auth(home, live)
+            return name
+    return store_auth(live)[0]
+
+
+@contextlib.contextmanager
+def locked():
+    STORE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(STORE, 0o700)
+    with open(STORE / ".lock", "w") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Error("Another cxs command is running.")
+        yield
+
+
+def check_file_store():
+    with contextlib.suppress(FileNotFoundError):
+        m = re.search(r'^\s*cli_auth_credentials_store\s*=\s*["\'](\w+)',
+                      (LIVE / "config.toml").read_text(), re.M)
+        if m and m.group(1) != "file":
+            raise Error(f'{LIVE}/config.toml sets cli_auth_credentials_store = "{m.group(1)}"; '
+                        'cxs only supports "file".')
+
+
+# ---------- codex ----------
+
+def codex_bin():
+    found = os.environ.get("CXS_CODEX") or shutil.which("codex")
+    if not found and os.path.exists(APP_CODEX):
+        found = APP_CODEX
+    if not found:
+        raise Error("codex command not found.")
+    return found
+
+
+def codex_env(home):
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("CODEX_") and k != "OPENAI_API_KEY"}
+    env["CODEX_HOME"] = str(home)
+    return env
+
+
+def query(home):
+    """Read quota through `codex app-server`. -> {plan, workspace, windows, error}"""
+    out = {"plan": None, "workspace": None, "windows": [], "error": None}
+    proc = subprocess.Popen([codex_bin(), "app-server"], env=codex_env(home), cwd=str(home),
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, text=True)
+    timer = threading.Timer(QUERY_TIMEOUT, proc.kill)
+    timer.start()
+
+    def send(**msg):
+        proc.stdin.write(json.dumps(msg) + "\n")
+        proc.stdin.flush()
+
+    pending = {1, 2}
+    try:
+        send(id=0, method="initialize",
+             params={"clientInfo": {"name": "cxs", "title": "cxs", "version": VERSION}})
+        for line in proc.stdout:
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if "method" in msg or "id" not in msg:
+                continue
+            result, err = msg.get("result") or {}, msg.get("error")
+            if msg["id"] == 0:
+                if err:
+                    out["error"] = err.get("message", "initialize failed")
+                    break
+                send(method="initialized")
+                send(id=1, method="account/read", params={"refreshToken": False})
+                send(id=2, method="account/rateLimits/read",
+                     params={"excludeResetCreditDetails": True})
+            elif msg["id"] == 1:
+                account = result.get("account") or {}
+                out["plan"] = account.get("planType")
+                out["workspace"] = account.get("workspaceName")
+                pending.discard(1)
+            elif msg["id"] == 2:
+                if err:
+                    out["error"] = err.get("message", "unknown error")
+                limits = result.get("rateLimits") or {}
+                out["windows"] = [
+                    {"minutes": w.get("windowDurationMins"),
+                     "left": max(0, 100 - w["usedPercent"]),
+                     "resets_at": w.get("resetsAt")}
+                    for w in (limits.get("primary"), limits.get("secondary")) if w]
+                pending.discard(2)
+            if not pending:
+                break
+        if pending and not out["error"]:
+            out["error"] = "no response from codex (timed out or exited early)"
+    except BrokenPipeError:
+        out["error"] = "codex app-server exited early"
+    finally:
+        # Close stdin so codex exits by itself instead of being cut off while saving new tokens.
+        with contextlib.suppress(BrokenPipeError):
+            proc.stdin.close()
+        try:
+            proc.wait(5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        timer.cancel()
+        proc.stdout.close()
+    return out
+
+
+def collect():
+    """List accounts with their quotas, queried in parallel."""
+    with locked():
+        active = sync_live()
+        saved = profiles()
+        rows = [{"number": i, "email": p[3], "active": n == active}
+                for i, (n, p) in enumerate(saved.items(), 1)]
+        homes = [LIVE if n == active else p[0] for n, p in saved.items()]
+        if rows:
+            with ThreadPoolExecutor(8) as pool:
+                for row, info in zip(rows, pool.map(query, homes)):
+                    row.update(info)
+    return rows
+
+
+# ---------- display ----------
+
+def color(code, text):
+    return f"\033[{code}m{text}\033[0m" if sys.stdout.isatty() else text
+
+
+def span(seconds):
+    minutes = max(0, int(seconds)) // 60
+    d, h, m = minutes // 1440, minutes // 60 % 24, minutes % 60
+    return f"{d}d{h}h" if d else f"{h}h{m:02d}m" if h else f"{m}m"
+
+
+def window_label(minutes):
+    if minutes == 300:
+        return "5h"
+    if minutes == 10080:
+        return "Week"
+    return span(minutes * 60) if minutes else "?"
+
+
+def window_text(w):
+    left = w["left"]
+    filled = round(left / 10)
+    bar = color("32" if left > 50 else "33" if left > 15 else "31",
+                "█" * filled + "░" * (10 - filled))
+    reset = f"  resets in {span(w['resets_at'] - time.time())}" if w["resets_at"] else ""
+    return f"     {window_label(w['minutes']):<5}{bar} {left:>3}% left{reset}"
+
+
+def explain(error):
+    if re.search(r"\b401\b|expired|sign in again|log in again|refresh token", error, re.I):
+        return "Login expired. Run: cxs add"
+    return "Error: " + error.splitlines()[0][:100]
+
+
+def plan_text(info):
+    return " · ".join(x for x in (info["plan"], info["workspace"]) if x)
+
+
+def show(rows):
+    for r in rows:
+        plan = f"  [{plan_text(r)}]" if plan_text(r) else ""
+        if r["active"]:
+            print(color("1;32", f"▶ {r['number']}. {r['email']}") + "  " + color("1;7;32", " IN USE ") + plan)
+        else:
+            print(f"  {r['number']}. {r['email']}{plan}")
+        for w in r["windows"]:
+            print(window_text(w))
+        if r["error"]:
+            print("     " + color("31", explain(r["error"])))
+        elif not r["windows"]:
+            print("     no quota data")
+
+
+def ask(question):
+    if not sys.stdin.isatty():
+        raise Error(f"{question} Confirmation needed: rerun with -y.")
+    return input(question + " [y/N] ").strip().lower() in ("y", "yes")
+
+
+# ---------- app ----------
+
+def processes():
+    out = subprocess.run(["ps", "-axww", "-o", "pid=,comm="], capture_output=True, text=True).stdout
+    return [tuple(line.strip().split(None, 1)) for line in out.splitlines() if " " in line.strip()]
+
+
+def app_running():
+    return any("/ChatGPT.app/Contents/" in c and os.path.basename(c) in ("ChatGPT", "codex")
+               for _, c in processes())
+
+
+def cli_pids():
+    return [p for p, c in processes()
+            if os.path.basename(c) == "codex" and "/ChatGPT.app/" not in c]
+
+
+def quit_app():
+    r = subprocess.run(["osascript", "-e", f'tell application id "{APP_ID}" to quit'],
+                       capture_output=True, text=True)
+    if r.returncode:
+        raise Error("Could not quit the ChatGPT app, nothing changed: " + r.stderr.strip())
+    deadline = time.time() + QUIT_TIMEOUT
+    while app_running():
+        if time.time() > deadline:
+            raise Error("The ChatGPT app did not quit in time, nothing changed. Quit it yourself and retry.")
+        time.sleep(0.3)
+
+
+def open_app():
+    # Right after quitting, macOS can still refuse to launch the app (error -600), so retry.
+    deadline = time.time() + REOPEN_TIMEOUT
+    while True:
+        r = subprocess.run(["open", "-b", APP_ID], capture_output=True, text=True)
+        if not r.returncode:
+            return
+        if time.time() > deadline:
+            print(f"Could not reopen the ChatGPT app, please open it yourself. ({r.stderr.strip()})")
+            return
+        time.sleep(1)
+
+
+# ---------- commands ----------
+
+def swap(name):
+    """Store the current login, then put account `name` into LIVE."""
+    if not sync_live() and read_auth(LIVE) is not None:
+        backup = STORE / f".backup-{int(time.time())}.json"
+        write_private(backup, (LIVE / "auth.json").read_text())
+        print(f"Current auth.json was not recognized, backed it up to {backup}.")
+    LIVE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    write_auth(LIVE, profiles()[name][1])
+
+
+def cmd_list(args):
+    rows = collect()
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+    elif rows:
+        show(rows)
+        if sys.stdout.isatty():
+            print(color("2", "\nSwitch: cxs use <number or email>   Add account: cxs add"))
+    else:
+        print("No accounts yet. Run: cxs add")
+
+
+def cmd_use(args):
+    check_file_store()
+    with locked():
+        active = sync_live()
+        saved = profiles()
+        name = resolve(args.account, saved)
+        email = saved[name][3]
+        if name == active and saved[name][1] == read_auth(LIVE):
+            print(f"Already using {email}.")
+            return
+        # Check the target before touching the current login.
+        info = None
+        if name != active and not args.force:
+            info = query(saved[name][0])
+            if info["error"]:
+                raise Error(f"Nothing changed, {email} has a problem.\n{explain(info['error'])}\n"
+                            f"To switch anyway: cxs use {args.account} -f")
+        running, cli = app_running(), cli_pids()
+        if cli:
+            print(f"{len(cli)} codex CLI/IDE process(es) running (pid {', '.join(cli)}). "
+                  "Quit them first: they keep using the old account.")
+        if (running or cli) and not args.yes:
+            what = "Restart the ChatGPT app (running tasks will stop)?" if running else "Switch anyway?"
+            if not ask(f"Switch to {email}. {what}"):
+                print("Cancelled, nothing changed.")
+                return
+        if running:
+            quit_app()
+        try:
+            swap(name)
+            plan = f" [{plan_text(info)}]" if info and plan_text(info) else ""
+            print(color("32", f"Switched to {email}{plan}"))
+            for w in info["windows"] if info else ():
+                print(window_text(w))
+        finally:
+            if running:
+                open_app()
+
+
+def cmd_add(args):
+    with locked():
+        sync_live()
+    tmp = Path(tempfile.mkdtemp(prefix=".login-", dir=STORE))
+    try:
+        init_home(tmp)
+        print("If the browser picks the wrong account, open the link in a private window.\n")
+        cmd = [codex_bin(), "login"] + (["--device-auth"] if args.device else [])
+        if subprocess.run(cmd, env=codex_env(tmp)).returncode:
+            raise Error("Login was not completed, nothing saved.")
+        auth = read_auth(tmp)
+        with locked():
+            name, new = store_auth(auth)
+            number = list(profiles()).index(name) + 1
+        print(f"\n{'Added' if new else 'Updated the login of'} {identify(auth)[1]}. "
+              f"Switch to it: cxs use {number}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def cmd_rm(args):
+    with locked():
+        active = sync_live()
+        saved = profiles()
+        name = resolve(args.account, saved)
+        email = saved[name][3]
+        if name == active:
+            raise Error(f"{email} is in use. Switch to another account first.")
+        if not args.yes and not ask(f"Delete the saved login of {email}?"):
+            print("Cancelled.")
+            return
+        shutil.rmtree(saved[name][0])
+    print(f"Deleted {email}.")
+
+
+HELP = """\
+cxs - switch Codex / ChatGPT app accounts and check 5h / weekly quota
+
+USAGE
+  cxs <command> [options]
+
+COMMANDS
+  list                 Show every account with its 5h and weekly quota (default)
+  add                  Log in to another account
+  use <account>        Switch to an account
+  rm <account>         Delete a saved account from this machine
+  help [command]       Show this help, or details and examples for a command
+
+  <account> is the number shown by "cxs list", an email, or part of an email.
+
+GETTING STARTED
+  1. cxs add           Log in to another account. The one you use now is
+                       saved automatically.
+  2. cxs list          Compare quotas
+  3. cxs use 2         Switch
+
+GOOD TO KNOW
+  - Switching restarts the ChatGPT app, so running tasks will stop.
+    cxs asks before doing that.
+  - Do not use Log out in the app to switch: it may revoke the saved login.
+  - Login expired? Run: cxs add
+  - Saved logins are in {store}. Keep that folder private.
+"""
+
+
+class Parser(argparse.ArgumentParser):
+    main_help = None
+
+    def format_help(self):
+        if not self.main_help:
+            return super().format_help()
+        return re.sub(r"^[A-Z][A-Z ]+$", lambda m: color("1", m.group()), self.main_help, flags=re.M)
+
+    def error(self, message):
+        topic = self.prog.replace("cxs", "cxs help", 1)
+        self.exit(2, f"cxs: {message}\nRun '{topic}' to see how to use it.\n")
+
+
+def build_parser():
+    p = Parser(prog="cxs")
+    p.main_help = HELP.format(store=str(STORE).replace(str(Path.home()), "~", 1))
+    p.set_defaults(fn=cmd_list, json=False)
+    p.add_argument("--version", action="version", version=f"cxs {VERSION}")
+    sub = p.add_subparsers(dest="command", metavar="command")
+
+    def command(name, fn, description, examples, aliases=()):
+        s = sub.add_parser(name, aliases=aliases, description=description, epilog="examples:\n" + examples,
+                           formatter_class=argparse.RawDescriptionHelpFormatter)
+        s.set_defaults(fn=fn)
+        return s
+
+    account_help = "list number, email, or part of an email"
+
+    s = command("list", cmd_list,
+                "Show the 5h and weekly quota left on every account, and when it resets.\n"
+                "The account Codex is using now is marked IN USE. Running just \"cxs\" does the same.",
+                "  cxs list\n"
+                "  cxs list --json      output for scripts", aliases=["ls"])
+    s.add_argument("--json", action="store_true", help="print JSON")
+
+    s = command("add", cmd_add,
+                "Log in to another account. The account you use now is kept and stays active.\n"
+                "Also use this to log in again when a saved account has expired.\n"
+                "If the browser picks the wrong account, open the link in a private window.",
+                "  cxs add\n"
+                "  cxs add --device     log in with a code instead")
+    s.add_argument("--device", action="store_true", help="log in with a device code")
+
+    s = command("use", cmd_use,
+                "Switch the ChatGPT app and Codex CLI to another account.\n"
+                "The account is checked first; if it has a problem, nothing changes.\n"
+                "If the ChatGPT app is open, it is restarted. Restart Codex CLI/IDE sessions yourself.",
+                "  cxs use 2\n"
+                "  cxs use ann@example.com\n"
+                "  cxs use ann          part of the email is enough\n"
+                "  cxs use 2 -y         switch without asking")
+    s.add_argument("account", help=account_help)
+    s.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
+    s.add_argument("-f", "--force", action="store_true",
+                   help="skip the account check, for example when offline")
+
+    s = command("rm", cmd_rm,
+                "Delete a saved account from this machine. The active account cannot be deleted.",
+                "  cxs rm 2")
+    s.add_argument("account", help=account_help)
+    s.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
+
+    def cmd_help(args):
+        (sub.choices[args.topic] if args.topic else p).print_help()
+
+    s = command("help", cmd_help, "Show help for cxs or for one command.", "  cxs help use")
+    s.add_argument("topic", nargs="?", metavar="command", choices=list(sub.choices),
+                   help="list, add, use, rm or help")
+    return p
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    try:
+        args.fn(args)
+    except Error as e:
+        print(f"cxs: {e}", file=sys.stderr)
+        return 1
+    except (KeyboardInterrupt, EOFError):
+        print()
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
