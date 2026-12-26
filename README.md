@@ -53,7 +53,22 @@ Switching quits and reopens the ChatGPT app, so running tasks will stop. Restart
 - `~/.codex-accounts` contains login tokens (files are 0600). Do not commit, sync or share it.
 - Chat history, config and skills in `~/.codex` are shared by all accounts.
 - Quotas come from `codex app-server` (`account/rateLimits/read`), which is still marked experimental and may change between Codex versions.
-- `cxs list` asks GitHub for a new version once a day and tells you if there is one. Set `CXS_NO_UPDATE_CHECK=1` to turn that off.
+
+## Update
+
+When a new release is out, `cxs list` shows it at the bottom:
+
+```
+Update 0.3.0 available (you have 0.2.0), run: cxs update
+```
+
+```bash
+cxs update
+```
+
+The new version is downloaded and tested before it replaces the old one, so a failed download changes nothing. If you run cxs from a git clone, use `git pull` instead.
+
+cxs asks GitHub at most once a day. Set `CXS_NO_UPDATE_CHECK=1` to turn that off.
 
 ## Uninstall
 
@@ -70,10 +85,23 @@ python3 -m unittest -v
 
 The tests use fake tokens in temporary folders and never touch your real login.
 
-To publish a release, set `VERSION` in `cxs`, commit, then push a matching tag. GitHub Actions runs the tests and creates the release:
+### Releasing
+
+Users only get new versions from releases, not from commits on `main`.
+
+1. Set the new version in `cxs`, for example `VERSION = "0.3.0"`, and commit.
+2. Push the commit with a matching tag:
+
+   ```bash
+   git tag v0.3.0 && git push origin main v0.3.0
+   ```
+
+3. GitHub Actions checks that the tag matches `VERSION`, runs the tests, and creates the release with the `cxs` file attached. If a step fails, no release is created.
+
+Check the result with `gh run list` and `gh release view v0.3.0`. If the tag did not start a run, push it again:
 
 ```bash
-git tag v0.2.0 && git push origin main v0.2.0
+git push origin :refs/tags/v0.3.0 && git push origin v0.3.0
 ```
 
 ## Disclaimer
